@@ -5,12 +5,13 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test test/",
-    "deploy": "wrangler deploy",
+    "deploy": "cf deploy",
     "probe:precip": "node scripts/probe-precip.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250510.0",
+    "cf": "^1.0.0",
     "typescript": "^5.6.3",
-    "wrangler": "^4.88.0"
+    "wrangler": "^4.172.1"
   }
 }
