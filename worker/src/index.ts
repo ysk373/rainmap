@@ -6,6 +6,7 @@ import {
   fetchJmaTargetTimesN2Body,
   fetchUpstreamTile,
   parseTargetTimesBody,
+  upstreamTileUrl,
 } from "./provider";
 import {
   JAPAN_COVERAGE_BBOX,
@@ -17,10 +18,22 @@ import {
 import {
   evaluatePrecipAtPoint,
   fakePrecipAlert,
+  latLonToTilePixel,
   pointInCoverage,
   precipHttpResult,
 } from "./precip";
 import { workersTileCache } from "./tile_cache";
+import {
+  basemapTileUrl,
+  fetchBasemapTile,
+  findFrame,
+  parseFrameParts,
+  parseThumbQuery,
+  renderThumbPng,
+  THUMB_CACHE_CONTROL,
+  THUMB_UPSTREAM_TIMEOUT_MS,
+  thumbCacheKey,
+} from "./thumb";
 
 const KV_SNAPSHOT = "radar:nowc:snapshot_v1";
 /** 後方互換: 旧 2 キー構成からの移行用 */
@@ -250,21 +263,6 @@ export async function ingestNowc(env: Env, correlationId: string): Promise<void>
       merged_frame_count: merged.length,
     }),
   );
-}
-
-function parseFrameParts(frameId: string): { basetime: string; validtime: string } | null {
-  let id = frameId;
-  try {
-    id = decodeURIComponent(frameId);
-  } catch {
-    /* そのまま */
-  }
-  const idx = id.indexOf("_");
-  if (idx <= 0 || idx === id.length - 1) return null;
-  const basetime = id.slice(0, idx);
-  const validtime = id.slice(idx + 1);
-  if (!/^\d{14}$/.test(basetime) || !/^\d{14}$/.test(validtime)) return null;
-  return { basetime, validtime };
 }
 
 export default {
@@ -544,6 +542,137 @@ export default {
           502,
           "precip_eval_failed",
           `降水評価に失敗しました: ${String(e)}`,
+          { cacheControl: "no-store" },
+        );
+      }
+    }
+
+    if (path === "/api/v1/radar/thumb.png" && request.method === "GET") {
+      const zb = zoomBounds(env);
+      const parsed = parseThumbQuery(url.searchParams, zb);
+      if (!parsed.ok) {
+        if (parsed.error_code === "invalid_frame_id" && isFakeEnabled(env)) {
+          return errorJson(request, env, 404, "not_found", "パスが見つかりません。", {
+            cacheControl: "no-store",
+          });
+        }
+        return errorJson(request, env, parsed.status, parsed.error_code, parsed.message, {
+          cacheControl: "no-store",
+        });
+      }
+      if (isFakeEnabled(env)) {
+        return errorJson(request, env, 404, "not_found", "パスが見つかりません。", {
+          cacheControl: "no-store",
+        });
+      }
+
+      let snap = await readSnapshot(env);
+      if (!snap) {
+        if (!isProduction(env)) {
+          try {
+            await ingestNowc(env, correlationId);
+            snap = await readSnapshot(env);
+          } catch (e) {
+            return errorJson(
+              request,
+              env,
+              503,
+              "meta_unavailable",
+              `上流の取得に失敗しました: ${String(e)}`,
+              { cacheControl: "no-store", extraHeaders: { "Retry-After": "120" } },
+            );
+          }
+        } else {
+          return errorJson(
+            request,
+            env,
+            503,
+            "warming_up",
+            "初回データを Cron で取得中です。数分後に再試行してください。",
+            { cacheControl: "no-store", extraHeaders: { "Retry-After": "120" } },
+          );
+        }
+      }
+      if (!snap || snap.entries.length === 0) {
+        return errorJson(request, env, 503, "meta_empty", "メタデータを構築できません。", {
+          cacheControl: "no-store",
+          extraHeaders: { "Retry-After": "120" },
+        });
+      }
+
+      const meta = buildRadarMetaV1({
+        apiOrigin: originForMeta,
+        entries: snap.entries,
+        fetchedAtMs: snap.fetchedAtMs,
+        zoomMin: zb.min,
+        zoomMax: zb.max,
+      });
+      if (!findFrame(meta.frames, parsed.frameId)) {
+        return errorJson(request, env, 404, "frame_not_found", "指定したコマがメタデータにありません。", {
+          cacheControl: "no-store",
+        });
+      }
+      const parts = parseFrameParts(parsed.frameId)!;
+      const tile = latLonToTilePixel(parsed.lat, parsed.lon, parsed.zoom);
+      const cacheKey = thumbCacheKey(
+        originForMeta,
+        parsed.lat,
+        parsed.lon,
+        parsed.frameId,
+        parsed.zoom,
+      );
+      const cache = workersTileCache();
+      const okHeaders = {
+        "Content-Type": "image/png",
+        "Cache-Control": THUMB_CACHE_CONTROL,
+        ...corsHeaders(request, env),
+      };
+
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        return new Response(cached, { status: 200, headers: okHeaders });
+      }
+
+      const basemapKey = basemapTileUrl(parsed.zoom, tile.x, tile.y);
+      const radarKey = upstreamTileUrl(parts.basetime, parts.validtime, parsed.zoom, tile.x, tile.y);
+      const signal = AbortSignal.timeout(THUMB_UPSTREAM_TIMEOUT_MS);
+      const loadTile = async (
+        key: string,
+        fetchTile: () => Promise<Response>,
+      ): Promise<{ bytes: Uint8Array; fromCache: boolean }> => {
+        let bytes: Uint8Array | null = null;
+        try {
+          bytes = await cache.match(key);
+        } catch {
+          bytes = null;
+        }
+        if (bytes) return { bytes, fromCache: true };
+        const res = await fetchTile();
+        if (!res.ok) throw new Error(`thumb_tile_http_${res.status}`);
+        const fetched = new Uint8Array(await res.arrayBuffer());
+        if (fetched.byteLength === 0) throw new Error("thumb_tile_empty");
+        return { bytes: fetched, fromCache: false };
+      };
+
+      try {
+        const [basemap, radar] = await Promise.all([
+          loadTile(basemapKey, () => fetchBasemapTile(parsed.zoom, tile.x, tile.y, signal)),
+          loadTile(radarKey, () =>
+            fetchUpstreamTile(parts.basetime, parts.validtime, parsed.zoom, tile.x, tile.y, signal),
+          ),
+        ]);
+        const png = await renderThumbPng(basemap.bytes, radar.bytes, tile.px, tile.py);
+        if (!basemap.fromCache) await cache.put(basemapKey, basemap.bytes);
+        if (!radar.fromCache) await cache.put(radarKey, radar.bytes);
+        await cache.put(cacheKey, png);
+        return new Response(png, { status: 200, headers: okHeaders });
+      } catch (e) {
+        return errorJson(
+          request,
+          env,
+          502,
+          "upstream_error",
+          `サムネイルを生成できませんでした: ${String(e)}`,
           { cacheControl: "no-store" },
         );
       }
