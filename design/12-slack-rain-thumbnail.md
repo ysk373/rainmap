@@ -49,10 +49,12 @@
 - **200**: `Content-Type: image/png`、**256×256**、RGBA 8-bit。
   `Cache-Control: public, max-age=86400`、既存の `corsHeaders` を付ける（`immutable` は付けない。ベースマップは OSM のタイルで不変と確認していないため）
 - 画像の内容:
-  - 画像は `(lat, lon)` を**含む** XYZ タイル `z/x/y` を 1 枚、そのまま 256×256 で使う（地点は画像の中心にはならない）
+  - **画像の中心 = `(lat, lon)`**。ズーム `z` の世界画素座標で地点を `(gx, gy)` とし、左上を `(floor(gx) − 128, floor(gy) − 128)` とする **256×256 の窓**を切り出して描く
+  - 窓が重なる XYZ タイル（x: 1〜2 枚、y: 1〜2 枚、**最大 4 枚**）を使う。ベースマップと雨雲は同じタイル集合（雨雲は `frame_id`）
   - **ベースマップ**: OpenStreetMap タイル（Web と同じタイル）を下に敷く
-  - **雨雲**: 同じ `z/x/y` の HRPNs タイル（`frame_id`）を重ねる。合成式は `α = 0.75 × a`（`a` は雨雲画素の alpha、0〜1）、`out = base × (1 − α) + radar × α`（Web のレイヤー `opacity: 0.75` と同じ掛かり方）
-  - **地点ピン**: `latLonToTilePixel` の画素 `(px, py)` を中心 `(px+0.5, py+0.5)` に同心円。距離 `d` で: `d ≤ 8` → 黒 alpha 0.55 を合成、`d ≤ 6` → 白で置換、`d ≤ 4` → 赤 `#d32f2f` で置換。画像の外（0〜255 の外）の画素は描かない（端では円が欠ける）
+  - **雨雲**: 同じタイルの HRPNs タイル（`frame_id`）を重ねる。合成式は `α = 0.75 × a`（`a` は雨雲画素の alpha、0〜1）、`out = base × (1 − α) + radar × α`（Web のレイヤー `opacity: 0.75` と同じ掛かり方）
+  - **地点ピン**: 画像の中心 `(128, 128)` に同心円。画素 `(i, j)` の中心 `(i+0.5, j+0.5)` との距離 `d` で: `d ≤ 8` → 黒 alpha 0.55 を合成、`d ≤ 6` → 白で置換、`d ≤ 4` → 赤 `#d32f2f` で置換。中心固定なので端で欠けない
+  - 窓に必要なタイルのどれかが取れない（非 2xx・時間切れ・空本文）・256×256 でない・デコード失敗のときは、部分的な絵を返さず 502 `upstream_error`
   - 文字・地名・帰属表示は**画像に描かない**（フォントを持たない）。帰属は Slack の本文に書く（§5）
 
 ### ステータスとエラー（JSON は既存 `errorJson` と同じ形、エラーは `no-store`）
@@ -83,7 +85,7 @@
 | 処理 | 使う既存部品 |
 |------|--------------|
 | `lat`/`lon` 検証・coverage | `pointInCoverage`、`alerts/precip` と同じ検証コード（`index.ts`） |
-| タイル座標・画素位置 | `latLonToTilePixel`（`precip.ts`） |
+| タイル座標・画素位置 | `latLonToTilePixel`（`precip.ts`）。中心合わせの連続世界画素座標は `thumb.ts` の `lonLatToWorldPixel`（同じ式）で求める |
 | ズームの丸め・範囲 | `clampEvenZoom`（`precip.ts`）、`zoomBounds`（`index.ts`、非 export のまま `index.ts` 内で使用） |
 | `frame_id` 分割・検証 | `parseFrameParts`（`index.ts`、非 export のまま `index.ts` 内で使用） |
 | コマの存在確認 | メタと同じ `buildRadarMetaV1(...).frames`（`catalog.ts`）を再利用（hrpns フィルタを別実装しない） |
@@ -97,7 +99,9 @@
   - `parseThumbQuery(params, zoomBounds)` → `{ ok, lat, lon, frameId, zoom }` または `{ ok: false, status, error_code, message }`（`lat`/`lon`/`frame_id`/`z` の解釈と検証。テスト対象）
   - `findFrame(frames, frameId)`（テスト対象）
   - `thumbCacheKey(origin, lat, lon, frameId, zoom)` → 正規化 URL 文字列（`String(Number(lat))` 等の数値表記、`z` は実効ズーム）
-  - `renderThumbPng(basePng, radarPng, px, py): Promise<Uint8Array>` — デコード → サイズ確認（両方 256×256）→ 合成 → ピン → エンコード
+  - `lonLatToWorldPixel(lat, lon, z)` → `{ gx, gy }`（連続の世界画素座標。テスト対象）
+  - `thumbTileSet(gx, gy)` → 窓が重なるタイル（`{ x, y, dx, dy }` 最大 4 枚。`dx`/`dy` は窓内への貼り付け位置。テスト対象）
+  - `renderThumbPng(baseTiles, radarTiles, placements): Promise<Uint8Array>` — 必要なタイル（各 256×256）をデコード → 窓へ敷く → 雨雲合成 → 中心ピン → エンコード
   - `encodePng(rgba, width, height): Promise<Uint8Array>` — IHDR（8-bit RGBA）／IDAT（`CompressionStream("deflate")`）／IEND、CRC32 は自前
   - `fetchBasemapTile(z, x, y, signal)` — OSM タイル。URL `https://tile.openstreetmap.org/{z}/{x}/{y}.png`、UA `rainmap-worker/0.1 (+https://github.com/ysk373/rainmap)`
   - `THUMB_BASEMAP_URL`、UA などの定数
@@ -106,7 +110,7 @@
 
 - 受信時: 正規化キー（上の `thumbCacheKey`）で `workersTileCache(...).match(key)` を**明示的に**引く。ヒットなら保存バイトをそのまま 200（ヘッダは §2 の 200 と同じ）で返し、計算しない
 - ミス時:
-  1. OSM タイルと雨雲タイルを**並列**に取得。合計 **4 秒**の `AbortSignal.timeout(4000)` を両方に渡す（`fetchUpstreamTile` に signal を渡す）
+  1. 窓に必要なタイル（ベースマップ最大 4 枚＋雨雲最大 4 枚）を**並列**に取得。合計 **4 秒**の `AbortSignal.timeout(4000)` を全部に渡す（`fetchUpstreamTile` に signal を渡す）
   2. 雨雲タイルのキャッシュキーは `upstreamTileUrl(...)`（`precip.ts` と同じキー。同じタイルを二重に上流取得しない）。OSM は OSM の URL
   3. 取得・デコード・合成・エンコードに成功したものだけ put（失敗はキャッシュしない。`precip` と同じ規則）。`ctx.waitUntil` で待たせない
   4. 完成 PNG を正規化キーで put（`max-age=86400`）
@@ -126,7 +130,7 @@
 
 ### 画像サイズ・ズームを 256×256・既定 8 にする理由
 
-- Free の CPU 10ms を考え、タイル 1 枚＋1 パスの画素処理に抑える（2×2 タイルの 512×512 は 4 倍のコストで予算外の恐れ）
+- Free の CPU 10ms を考え、画素処理は 256×256 の 1 窓（65,536 画素）に抑える。タイルは最大 4 枚（ベース＋雨雲で最大 8 枚のデコード。既存 `alerts/precip` の 12〜13 枚より少ない）。512×512 の画像にすると画素処理もエンコードも 4 倍になるのでやらない
 - 既定ズーム 8 は判定の `z` 既定・地図リンク `map_url` と同じで、通知の判定と画像の範囲が一致する
 
 ---
@@ -139,14 +143,16 @@
    - `thumbUrl` = `${watch.api_base}/api/v1/radar/thumb.png?lat=${lat}&lon=${lon}&frame_id=${alert.onset.frame_id}`（`z` は付けない = 既定 8）
    - `text` の最終行を `出典: 気象庁ナウキャスト（rainmap）/ 地図データ: © OpenStreetMap contributors（https://www.openstreetmap.org/copyright）` に変更
    - `slackMessage`（object）= `{ blocks: [ section(本文 text), image(image_url=thumbUrl, alt_text=`${place} の雨雲（${etaText}・${label}）`, title=plain_text `${place} の雨雲レーダー`) ] }`
-2. **`サムネイル確認`**（HTTP Request）: `thumbUrl` を GET、タイムアウト **8 秒**（Worker の上流 4 秒＋合成より長く、Slack の取得拒否の目安 10 秒より短い）、「エラーにしない」で応答のステータスとヘッダーを受け取る（レスポンスはバイナリ）
-3. **`サムネイルあり？`**（IF）: `status 200` かつ `content-type` が `image/png` → true
-4. **`Slack投稿（画像）`**（Slack ノード）: `messageType: block`、`blocksUi: ={{ $json.slackMessage }}`、`text: ={{ $('重複抑制と文面').item.json.text }}`。**On Error を「Continue (using error output)」**にする
+2. **`サムネイル確認`**（HTTP Request）: `method: GET`、`thumbUrl`、タイムアウト **8 秒**（Worker の上流 4 秒＋合成より長く、Slack の取得拒否の目安 10 秒より短い）、`fullResponse: true`・`neverError: true`・`responseFormat: "file"`（`json = { headers, statusCode, statusMessage }`、`headers` のキーは小文字の `content-type`）。**On Error は「Continue (using error output)」**（接続エラー・タイムアウト時はエラー出力へ）
+3. **`サムネイルあり？`**（IF）: `statusCode === 200` かつ `headers['content-type']` が `image/png` を含む → true（正常出力だけを受けるので `headers`・`statusCode` は必ずある）
+4. **`Slack投稿（画像）`**（Slack ノード）: `messageType: block`、`blocksUi: ={{ $('重複抑制と文面').item.json.slackMessage }}`、`text: ={{ $('重複抑制と文面').item.json.text }}`（`サムネイル確認` の後は `$json` が応答ヘッダ・ステータスに置き換わるため、前のノードを名前で参照する）。**On Error を「Continue (using error output)」**にする
 5. **`Slack投稿`**（既存のテキスト投稿）: `text` の参照を `={{ $('重複抑制と文面').item.json.text }}` に変える（画像ありのエラー出力からも同じ本文を出せるようにする）
 
-接続: `未通知のonset？` true → `サムネイル確認` → `サムネイルあり？`
-- true → `Slack投稿（画像）`。その**エラー出力** → `Slack投稿`
-- false → `Slack投稿`
+接続: `未通知のonset？` true → `サムネイル確認`
+- 正常出力 → `サムネイルあり？`
+  - true → `Slack投稿（画像）`。その**エラー出力** → `Slack投稿`
+  - false → `Slack投稿`
+- `サムネイル確認` の**エラー出力** → `Slack投稿`
 
 反映: n8n への再インポートは手動（`ysk373/n8n` の README に手順を書く）。
 
@@ -156,8 +162,9 @@
 
 | 状況 | 動き |
 |------|------|
-| Worker が 4xx / 404 / 503 / フェイク 404 | `サムネイル確認` が 200 以外 → **本文のみ投稿**（警報は届く） |
-| Worker が 502 / 落ちている / n8n の 8 秒タイムアウト | 同上 → **本文のみ投稿** |
+| `サムネイル確認` が接続エラー・8 秒タイムアウト | エラー出力 → **本文のみ投稿**（警報は届く） |
+| Worker が 4xx / 404 / 503 / フェイク 404 | `サムネイル確認` は 200 以外を返す → `サムネイルあり？` false → **本文のみ投稿**（警報は届く） |
+| Worker が 502 | 同上 → **本文のみ投稿** |
 | 雨雲タイル・OSM タイルの上流失敗 | Worker 502 → 本文のみ投稿 |
 | `サムネイル確認` は 200 だが Slack の取得だけ失敗 | `Slack投稿（画像）` がエラー → エラー出力から **`Slack投稿`（本文のみ）** に落ちる |
 | 同じ onset の重複 | 従来どおり投稿しない（変更なし） |
@@ -200,8 +207,10 @@
 
 - `worker/test/thumb.test.mjs`（`node:test`、`thumb.ts` の純粋関数を対象）
   - `encodePng` → `decodePng` の往復で全画素が一致する
-  - `renderThumbPng`: ベース画素が残る／雨雲の不透明画素が `α = 0.75` で混ざる／半透明画素は `0.75 × a` で混ざる／透過の雨雲画素はベースのまま／中心にピンの赤が乗る／ピンが端（`px=0`・`px=255`）で画像外へはみ出さない
-  - 入力サイズが 256×256 でないとき失敗する
+  - `lonLatToWorldPixel`: z=8 の既知地点で世界画素座標が式どおり（例: 35.450234, 139.634223 → tile 227/101 付近）
+  - `thumbTileSet`: 窓がタイル境界をまたぐとき 2〜4 枚と貼り付け位置 `dx`/`dy` を返す。またがないとき 1 枚
+  - `renderThumbPng`: ベース画素が残る／雨雲の不透明画素が `α = 0.75` で混ざる／半透明画素は `0.75 × a` で混ざる／透過の雨雲画素はベースのまま／4 枚のタイルが正しい象限に敷かれる（タイル境界をまたぐ地点）／画像中心 `(128, 128)` にピンの赤が乗る
+  - 入力タイルが 256×256 でないとき失敗する
   - `parseThumbQuery`: `invalid_lat_lon`・`out_of_coverage`・`invalid_frame_id`（欠落・形式）・`z` の偶数丸めと既定 8
   - `findFrame`: 無いコマ → not found
 - 既存 `npm test` / `npm run typecheck` が通る
@@ -215,3 +224,4 @@
 
 - rev.1: 初版（Slack 雨通知のサムネイル画像。Worker の thumb エンドポイントと n8n の Block Kit 化）
 - rev.2: 設計レビュー（`reviews/2026-12-25-design-12-review.md`）反映。ピン位置は「タイル 1 枚の `(px, py)`」に統一（中心ではない）、キャッシュの hit/miss 手順とキー規則、`immutable` 撤回、KV 状態・入力不正・フェイクの判定順、時間上限（Worker 4 秒・n8n 8 秒）、ズームを判定と同じ 8 に統一、合成式とピンの画素規則、帰属文言、n8n の失敗フォールバック、テスト範囲
+- rev.3: 実装中の目視で、地点を含むタイル 1 枚だけだと地点が画像の端に寄り、ピンが欠け、周囲の雨（北側など）が切れることが分かったため、**画像の中心 = 地点**に変更（256×256 の窓を最大 4 枚のタイルから切り出す。ピンは中心固定で欠けない）。n8n の `サムネイル確認` は onError を error output にして失敗経路を明確化（`サムネイルあり？` は正常出力のみ受ける）
