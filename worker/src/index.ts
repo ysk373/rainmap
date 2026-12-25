@@ -18,7 +18,6 @@ import {
 import {
   evaluatePrecipAtPoint,
   fakePrecipAlert,
-  latLonToTilePixel,
   pointInCoverage,
   precipHttpResult,
 } from "./precip";
@@ -33,6 +32,8 @@ import {
   THUMB_CACHE_CONTROL,
   THUMB_UPSTREAM_TIMEOUT_MS,
   thumbCacheKey,
+  lonLatToWorldPixel,
+  thumbTileSet,
 } from "./thumb";
 
 const KV_SNAPSHOT = "radar:nowc:snapshot_v1";
@@ -613,7 +614,8 @@ export default {
         });
       }
       const parts = parseFrameParts(parsed.frameId)!;
-      const tile = latLonToTilePixel(parsed.lat, parsed.lon, parsed.zoom);
+      const world = lonLatToWorldPixel(parsed.lat, parsed.lon, parsed.zoom);
+      const placements = thumbTileSet(world.gx, world.gy);
       const cacheKey = thumbCacheKey(
         originForMeta,
         parsed.lat,
@@ -633,37 +635,60 @@ export default {
         return new Response(cached, { status: 200, headers: okHeaders });
       }
 
-      const basemapKey = basemapTileUrl(parsed.zoom, tile.x, tile.y);
-      const radarKey = upstreamTileUrl(parts.basetime, parts.validtime, parsed.zoom, tile.x, tile.y);
       const signal = AbortSignal.timeout(THUMB_UPSTREAM_TIMEOUT_MS);
+      type LoadedTile = { key: string; bytes: Uint8Array; fromCache: boolean };
       const loadTile = async (
         key: string,
         fetchTile: () => Promise<Response>,
-      ): Promise<{ bytes: Uint8Array; fromCache: boolean }> => {
+      ): Promise<LoadedTile> => {
         let bytes: Uint8Array | null = null;
         try {
           bytes = await cache.match(key);
         } catch {
           bytes = null;
         }
-        if (bytes) return { bytes, fromCache: true };
+        if (bytes) return { key, bytes, fromCache: true };
         const res = await fetchTile();
         if (!res.ok) throw new Error(`thumb_tile_http_${res.status}`);
         const fetched = new Uint8Array(await res.arrayBuffer());
         if (fetched.byteLength === 0) throw new Error("thumb_tile_empty");
-        return { bytes: fetched, fromCache: false };
+        return { key, bytes: fetched, fromCache: false };
       };
 
       try {
         const [basemap, radar] = await Promise.all([
-          loadTile(basemapKey, () => fetchBasemapTile(parsed.zoom, tile.x, tile.y, signal)),
-          loadTile(radarKey, () =>
-            fetchUpstreamTile(parts.basetime, parts.validtime, parsed.zoom, tile.x, tile.y, signal),
+          Promise.all(
+            placements.map((p) =>
+              loadTile(basemapTileUrl(parsed.zoom, p.x, p.y), () =>
+                fetchBasemapTile(parsed.zoom, p.x, p.y, signal),
+              ),
+            ),
+          ),
+          Promise.all(
+            placements.map((p) =>
+              loadTile(
+                upstreamTileUrl(parts.basetime, parts.validtime, parsed.zoom, p.x, p.y),
+                () =>
+                  fetchUpstreamTile(
+                    parts.basetime,
+                    parts.validtime,
+                    parsed.zoom,
+                    p.x,
+                    p.y,
+                    signal,
+                  ),
+              ),
+            ),
           ),
         ]);
-        const png = await renderThumbPng(basemap.bytes, radar.bytes, tile.px, tile.py);
-        if (!basemap.fromCache) await cache.put(basemapKey, basemap.bytes);
-        if (!radar.fromCache) await cache.put(radarKey, radar.bytes);
+        const png = await renderThumbPng(
+          basemap.map((t) => t.bytes),
+          radar.map((t) => t.bytes),
+          placements,
+        );
+        for (const t of [...basemap, ...radar]) {
+          if (!t.fromCache) await cache.put(t.key, t.bytes);
+        }
         await cache.put(cacheKey, png);
         return new Response(png, { status: 200, headers: okHeaders });
       } catch (e) {

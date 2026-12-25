@@ -108,6 +108,37 @@ export function basemapTileUrl(z: number, x: number, y: number): string {
   return `${THUMB_BASEMAP_URL}/${z}/${x}/${y}.png`;
 }
 
+export function lonLatToWorldPixel(
+  lat: number,
+  lon: number,
+  z: number,
+): { gx: number; gy: number } {
+  const n = 2 ** z;
+  const gx = ((lon + 180) / 360) * n * THUMB_SIZE;
+  const latRad = (lat * Math.PI) / 180;
+  const gy = ((1 - Math.asinh(Math.tan(latRad)) / Math.PI) / 2) * n * THUMB_SIZE;
+  return { gx, gy };
+}
+
+export type ThumbTilePlacement = { x: number; y: number; dx: number; dy: number };
+
+/** 中心 (gx, gy) の 256×256 窓が重なる XYZ タイル（最大 4 枚）と窓内の貼り付け位置 */
+export function thumbTileSet(gx: number, gy: number): ThumbTilePlacement[] {
+  const left = Math.floor(gx) - THUMB_SIZE / 2;
+  const top = Math.floor(gy) - THUMB_SIZE / 2;
+  const x0 = Math.floor(left / THUMB_SIZE);
+  const x1 = Math.floor((left + THUMB_SIZE - 1) / THUMB_SIZE);
+  const y0 = Math.floor(top / THUMB_SIZE);
+  const y1 = Math.floor((top + THUMB_SIZE - 1) / THUMB_SIZE);
+  const tiles: ThumbTilePlacement[] = [];
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      tiles.push({ x, y, dx: x * THUMB_SIZE - left, dy: y * THUMB_SIZE - top });
+    }
+  }
+  return tiles;
+}
+
 export async function fetchBasemapTile(
   z: number,
   x: number,
@@ -195,42 +226,78 @@ export async function encodePng(
   return png;
 }
 
-export async function renderThumbPng(
-  basePng: Uint8Array,
-  radarPng: Uint8Array,
-  px: number,
-  py: number,
-): Promise<Uint8Array> {
-  const base = await decodePng(basePng);
-  const radar = await decodePng(radarPng);
-  if (
-    base.width !== THUMB_SIZE ||
-    base.height !== THUMB_SIZE ||
-    radar.width !== THUMB_SIZE ||
-    radar.height !== THUMB_SIZE
-  ) {
+async function decodeThumbTile(png: Uint8Array) {
+  const decoded = await decodePng(png);
+  if (decoded.width !== THUMB_SIZE || decoded.height !== THUMB_SIZE) {
     throw new Error("thumb_unexpected_size");
   }
+  return decoded;
+}
 
-  const out = new Uint8Array(base.rgba);
-  for (let o = 0; o < out.length; o += 4) {
-    const a = radar.rgba[o + 3]! / 255;
-    if (a <= 0) continue;
-    const alpha = RADAR_OPACITY * a;
-    const inv = 1 - alpha;
-    out[o] = Math.round(out[o]! * inv + radar.rgba[o]! * alpha);
-    out[o + 1] = Math.round(out[o + 1]! * inv + radar.rgba[o + 1]! * alpha);
-    out[o + 2] = Math.round(out[o + 2]! * inv + radar.rgba[o + 2]! * alpha);
+function tileOverlap(dx: number, dy: number): { x0: number; x1: number; y0: number; y1: number } {
+  return {
+    x0: Math.max(0, -dx),
+    x1: Math.min(THUMB_SIZE, THUMB_SIZE - dx),
+    y0: Math.max(0, -dy),
+    y1: Math.min(THUMB_SIZE, THUMB_SIZE - dy),
+  };
+}
+
+export async function renderThumbPng(
+  baseTiles: readonly Uint8Array[],
+  radarTiles: readonly Uint8Array[],
+  placements: readonly ThumbTilePlacement[],
+): Promise<Uint8Array> {
+  if (baseTiles.length !== placements.length || radarTiles.length !== placements.length) {
+    throw new Error("thumb_tile_count_mismatch");
+  }
+  const bases = await Promise.all(baseTiles.map(decodeThumbTile));
+  const radars = await Promise.all(radarTiles.map(decodeThumbTile));
+
+  const out = new Uint8Array(THUMB_SIZE * THUMB_SIZE * 4);
+  for (let n = 0; n < placements.length; n++) {
+    const p = placements[n]!;
+    const tile = bases[n]!;
+    const { x0, x1, y0, y1 } = tileOverlap(p.dx, p.dy);
+    for (let ty = y0; ty < y1; ty++) {
+      const wy = p.dy + ty;
+      const src = (ty * THUMB_SIZE + x0) * 4;
+      const dst = (wy * THUMB_SIZE + p.dx + x0) * 4;
+      out.set(tile.rgba.subarray(src, src + (x1 - x0) * 4), dst);
+    }
   }
 
-  const y0 = Math.max(0, py - 8);
-  const y1 = Math.min(THUMB_SIZE - 1, py + 8);
-  const x0 = Math.max(0, px - 8);
-  const x1 = Math.min(THUMB_SIZE - 1, px + 8);
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const d = Math.hypot(x - px, y - py);
-      if (d > 8) continue;
+  for (let n = 0; n < placements.length; n++) {
+    const p = placements[n]!;
+    const tile = radars[n]!;
+    const { x0, x1, y0, y1 } = tileOverlap(p.dx, p.dy);
+    for (let ty = y0; ty < y1; ty++) {
+      const wy = p.dy + ty;
+      for (let tx = x0; tx < x1; tx++) {
+        const si = (ty * THUMB_SIZE + tx) * 4;
+        const a = tile.rgba[si + 3]! / 255;
+        if (a <= 0) continue;
+        const alpha = RADAR_OPACITY * a;
+        const inv = 1 - alpha;
+        const di = (wy * THUMB_SIZE + p.dx + tx) * 4;
+        out[di] = Math.round(out[di]! * inv + tile.rgba[si]! * alpha);
+        out[di + 1] = Math.round(out[di + 1]! * inv + tile.rgba[si + 1]! * alpha);
+        out[di + 2] = Math.round(out[di + 2]! * inv + tile.rgba[si + 2]! * alpha);
+      }
+    }
+  }
+
+  const cx = THUMB_SIZE / 2;
+  const cy = THUMB_SIZE / 2;
+  const r = 8;
+  const px0 = Math.max(0, Math.floor(cx - r) - 1);
+  const px1 = Math.min(THUMB_SIZE - 1, Math.ceil(cx + r) + 1);
+  const py0 = Math.max(0, Math.floor(cy - r) - 1);
+  const py1 = Math.min(THUMB_SIZE - 1, Math.ceil(cy + r) + 1);
+  for (let y = py0; y <= py1; y++) {
+    for (let x = px0; x <= px1; x++) {
+      const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      if (d > r) continue;
       const o = (y * THUMB_SIZE + x) * 4;
       if (d <= 4) {
         out[o] = PIN_RED[0];

@@ -1,4 +1,4 @@
-// design/12 §8: thumb.ts の純粋関数（エンコード・合成・クエリ解釈・コマ照合）。
+// design/12 §8: thumb.ts の純粋関数（エンコード・合成・クエリ解釈・コマ照合・窓タイル）。
 // 実行: cd worker && npm test（= tsc -p tsconfig.test.json && node --test test/）
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -6,9 +6,15 @@ import { createRequire } from "node:module";
 import { deflateSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
-const { encodePng, renderThumbPng, parseThumbQuery, findFrame, thumbCacheKey } = require(
-  "../dist/test-build/thumb.js",
-);
+const {
+  encodePng,
+  renderThumbPng,
+  parseThumbQuery,
+  findFrame,
+  thumbCacheKey,
+  lonLatToWorldPixel,
+  thumbTileSet,
+} = require("../dist/test-build/thumb.js");
 const { decodePng } = require("../dist/test-build/png.js");
 
 const CRC_TABLE = (() => {
@@ -74,7 +80,67 @@ test("encodePng → decodePng の往復で全画素が一致する", async () =>
   assert.deepEqual(decoded.rgba, rgba);
 });
 
-test("renderThumbPng: ベース残存・雨雲の合成（不透明／半透明／透過）・ピン", async () => {
+test("lonLatToWorldPixel: z=8 の既知地点で tile 227/101 付近の連続世界画素座標", () => {
+  const { gx, gy } = lonLatToWorldPixel(35.450234, 139.634223, 8);
+  assert.ok(Math.abs(gx - 58187.63455146667) < 1e-6);
+  assert.ok(Math.abs(gy - 25858.33229129541) < 1e-6);
+  assert.equal(Math.floor(gx / 256), 227);
+  assert.equal(Math.floor(gy / 256), 101);
+  assert.equal(Math.floor(gx) - 128, 58059);
+  assert.equal(Math.floor(gy) - 128, 25730);
+});
+
+test("thumbTileSet: 境界をまたぐと 4 枚と貼り付け位置 dx/dy を返す", () => {
+  const { gx, gy } = lonLatToWorldPixel(35.450234, 139.634223, 8);
+  assert.deepEqual(thumbTileSet(gx, gy), [
+    { x: 226, y: 100, dx: -203, dy: -130 },
+    { x: 227, y: 100, dx: 53, dy: -130 },
+    { x: 226, y: 101, dx: -203, dy: 126 },
+    { x: 227, y: 101, dx: 53, dy: 126 },
+  ]);
+});
+
+test("thumbTileSet: 窓がタイルに収まると 1 枚、片軸だけまたぐと 2 枚", () => {
+  assert.deepEqual(thumbTileSet(256 * 10 + 128, 256 * 20 + 128), [
+    { x: 10, y: 20, dx: 0, dy: 0 },
+  ]);
+  assert.deepEqual(thumbTileSet(1000, 256 * 5 + 128), [
+    { x: 3, y: 5, dx: -104, dy: 0 },
+    { x: 4, y: 5, dx: 152, dy: 0 },
+  ]);
+});
+
+test("renderThumbPng: 4 枚のタイルが正しい象限に敷かれ、中心にピンが乗る", async () => {
+  const placements = thumbTileSet(58187.63455146667, 25858.33229129541);
+  assert.equal(placements.length, 4);
+  const colors = new Map([
+    ["226,100", [10, 20, 30, 255]],
+    ["227,100", [40, 50, 60, 255]],
+    ["226,101", [70, 80, 90, 255]],
+    ["227,101", [100, 110, 120, 255]],
+  ]);
+  const baseTiles = placements.map((p) =>
+    makePng(256, 256, solid(colors.get(`${p.x},${p.y}`))),
+  );
+  const radarTiles = placements.map(() =>
+    makePng(256, 256, solid([0, 0, 0, 0])),
+  );
+  const out = await decodePng(await renderThumbPng(baseTiles, radarTiles, placements));
+
+  // 窓の左上 (58059, 25730): タイル境界 x=53 / y=126 で象限が切り替わる
+  assert.deepEqual(rgbaAt(out, 0, 0), [10, 20, 30, 255]); // x=226, y=100 の内側
+  assert.deepEqual(rgbaAt(out, 52, 125), [10, 20, 30, 255]);
+  assert.deepEqual(rgbaAt(out, 53, 125), [40, 50, 60, 255]); // x=227, y=100
+  assert.deepEqual(rgbaAt(out, 52, 126), [70, 80, 90, 255]); // x=226, y=101
+  assert.deepEqual(rgbaAt(out, 53, 126), [100, 110, 120, 255]); // x=227, y=101
+  assert.deepEqual(rgbaAt(out, 255, 255), [100, 110, 120, 255]);
+
+  // ピンは常に画像中心
+  assert.deepEqual(rgbaAt(out, 128, 128), [0xd3, 0x2f, 0x2f, 255]);
+});
+
+test("renderThumbPng: ベース残存・雨雲の合成（不透明／半透明／透過）・中心ピン", async () => {
+  const placements = [{ x: 0, y: 0, dx: 0, dy: 0 }];
   const baseColor = [40, 80, 120, 255];
   const basePng = makePng(256, 256, solid(baseColor));
   const radarPng = makePng(256, 256, (x, y) => {
@@ -83,7 +149,7 @@ test("renderThumbPng: ベース残存・雨雲の合成（不透明／半透明�
     if (x === 30 && y === 30) return [255, 255, 255, 0]; // 完全透過
     return [0, 0, 0, 0];
   });
-  const png = await renderThumbPng(basePng, radarPng, 200, 200);
+  const png = await renderThumbPng([basePng], [radarPng], placements);
   const out = await decodePng(png);
 
   // 透過の雨雲画素はベースのまま
@@ -107,40 +173,27 @@ test("renderThumbPng: ベース残存・雨雲の合成（不透明／半透明�
     255,
   ]);
 
-  // ピン: 中心は赤、距離 5 は白、距離 7 は黒 alpha 0.55 合成
-  assert.deepEqual(rgbaAt(out, 200, 200), [0xd3, 0x2f, 0x2f, 255]);
-  assert.deepEqual(rgbaAt(out, 205, 200), [255, 255, 255, 255]);
-  assert.deepEqual(rgbaAt(out, 207, 200), [
+  // ピン: 中心 (128,128)、画素中心 (i+0.5, j+0.5) との距離で判定
+  assert.deepEqual(rgbaAt(out, 128, 128), [0xd3, 0x2f, 0x2f, 255]);
+  assert.deepEqual(rgbaAt(out, 131, 128), [0xd3, 0x2f, 0x2f, 255]); // d≈3.54 ≤ 4
+  assert.deepEqual(rgbaAt(out, 133, 127), [255, 255, 255, 255]); // d≈5.52 ≤ 6
+  assert.deepEqual(rgbaAt(out, 135, 128), [
     Math.round(40 * 0.45),
     Math.round(80 * 0.45),
     Math.round(120 * 0.45),
     255,
-  ]);
+  ]); // d≈7.52 ≤ 8（黒 alpha 0.55 合成）
+  assert.deepEqual(rgbaAt(out, 137, 128), baseColor); // d≈9.51 > 8
 });
 
-test("renderThumbPng: ピンが端（px=0 / px=255）でも画像外へはみ出さない", async () => {
-  const baseColor = [40, 80, 120, 255];
-  const basePng = makePng(256, 256, solid(baseColor));
-  const transparentPng = makePng(256, 256, solid([0, 0, 0, 0]));
-
-  for (const [px, py, edgeX, farX] of [
-    [0, 0, 0, 10],
-    [255, 255, 255, 245],
-  ]) {
-    const out = await decodePng(await renderThumbPng(basePng, transparentPng, px, py));
-    assert.equal(out.width, 256);
-    assert.equal(out.height, 256);
-    assert.deepEqual(rgbaAt(out, edgeX, py), [0xd3, 0x2f, 0x2f, 255]);
-    assert.deepEqual(rgbaAt(out, farX, py), baseColor);
-  }
-});
-
-test("renderThumbPng: 入力サイズが 256×256 でないとき失敗する", async () => {
+test("renderThumbPng: 入力が 256×256 でない・枚数が合わないとき失敗する", async () => {
+  const placements = [{ x: 0, y: 0, dx: 0, dy: 0 }];
   const basePng = makePng(256, 256, solid([1, 2, 3, 255]));
   const smallPng = makePng(128, 128, solid([1, 2, 3, 255]));
   const transparentPng = makePng(256, 256, solid([0, 0, 0, 0]));
-  await assert.rejects(renderThumbPng(smallPng, transparentPng, 128, 128));
-  await assert.rejects(renderThumbPng(basePng, smallPng, 128, 128));
+  await assert.rejects(renderThumbPng([smallPng], [transparentPng], placements));
+  await assert.rejects(renderThumbPng([basePng], [smallPng], placements));
+  await assert.rejects(renderThumbPng([basePng], [], placements));
 });
 
 test("parseThumbQuery: lat/lon・coverage・frame_id・z の検証と偶数丸め", () => {
