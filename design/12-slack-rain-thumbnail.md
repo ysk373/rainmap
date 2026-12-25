@@ -6,7 +6,7 @@
 - Worker の **`GET /api/v1/radar/thumb.png`** の契約と合成の仕方
 - **n8n** ワークフローの変更（Block Kit image block）と、画像が出ないときの落とし方
 
-本書は **拡張（informative + 新規契約の提案）** です。実装はこれから。既存の判定 API（`design/11`）と地図 UI（`design/02`）は変えません。
+本書は **拡張（informative + 新規契約）** です。Worker 側は本リポジトリ、n8n 側は ysk373/n8n の別 PR で実装します。既存の判定 API（`design/11`）と地図 UI（`design/02`）は変えません。
 
 ---
 
@@ -74,7 +74,7 @@
 | `FAKE_PROVIDER` 有効（非本番） | 404 | `not_found`（偽画像は作らない） |
 
 - 上流 404 の雨雲タイルは、`/tiles/nowc/...` の 404 `tile_not_found` ではなく 502 `upstream_error` にする（`alerts/precip` の「コマ失敗」と同じ扱い。n8n は 200 以外をすべて本文のみ投稿に落とすので区別は不要）
-- フェイク判定は `frame_id` の形式検証より**先**（フェイクの `onset.frame_id` は `fake_forecast` で形式に合わないため）
+- 判定の順序は `lat`/`lon` 検証・coverage 判定（`alerts/precip` と同じ。非本番フェイクでも 400）→ 非本番フェイクなら `frame_id` の形式不正も 404 `not_found` に付け替え（フェイクの `onset.frame_id` は `fake_forecast` で形式に合わないため）→ `frame_id` 検証・KV 状態
 - GET 以外は既存ルートと同じく 404 `not_found` に落ちる（ルート条件に GET を含める）
 - スナップショットが `stale` でも、`frames` にある `frame_id` なら 200 で返す（コマは `frame_id` で不変。`alerts/precip` が stale でも評価を続けるのと同じ）
 
@@ -85,9 +85,9 @@
 | 処理 | 使う既存部品 |
 |------|--------------|
 | `lat`/`lon` 検証・coverage | `pointInCoverage`、`alerts/precip` と同じ検証コード（`index.ts`） |
-| タイル座標・画素位置 | `latLonToTilePixel`（`precip.ts`）。中心合わせの連続世界画素座標は `thumb.ts` の `lonLatToWorldPixel`（同じ式）で求める |
+| タイル座標・画素位置 | thumb は `thumb.ts` の `lonLatToWorldPixel`（`latLonToTilePixel` と同じ式の連続版）だけを使う。`latLonToTilePixel` は alerts 経路で未変更 |
 | ズームの丸め・範囲 | `clampEvenZoom`（`precip.ts`）、`zoomBounds`（`index.ts`、非 export のまま `index.ts` 内で使用） |
-| `frame_id` 分割・検証 | `parseFrameParts`（`index.ts`、非 export のまま `index.ts` 内で使用） |
+| `frame_id` 分割・検証 | `parseFrameParts`（`index.ts` から `thumb.ts` へ移設して export。`/tiles/nowc/...` と thumb で共用） |
 | コマの存在確認 | メタと同じ `buildRadarMetaV1(...).frames`（`catalog.ts`）を再利用（hrpns フィルタを別実装しない） |
 | PNG デコード | `decodePng`（`png.ts`）。対応は **color type 3（bit depth 4/8）と type 6（8-bit）のみ**、interlace は非対応。OSM は type 3 8-bit、雨雲は type 3 4-bit（実測、interlace 0）で範囲内 |
 | 雨雲タイル取得 | `fetchUpstreamTile`（`provider.ts`。上流 JMA・UA `rainmap-worker/0.1`） |
@@ -142,11 +142,11 @@
 1. **`重複抑制と文面` コードノード**に追加:
    - `thumbUrl` = `${watch.api_base}/api/v1/radar/thumb.png?lat=${lat}&lon=${lon}&frame_id=${alert.onset.frame_id}`（`z` は付けない = 既定 8）
    - `text` の最終行を `出典: 気象庁ナウキャスト（rainmap）/ 地図データ: © OpenStreetMap contributors（https://www.openstreetmap.org/copyright）` に変更
-   - `slackMessage`（object）= `{ blocks: [ section(本文 text), image(image_url=thumbUrl, alt_text=`${place} の雨雲（${etaText}・${label}）`, title=plain_text `${place} の雨雲レーダー`) ] }`
+   - `slackBlocksJson`（**JSON 文字列**）= `JSON.stringify({ blocks: [ section(本文 text), image(image_url=thumbUrl, alt_text=`${place} の雨雲（${etaText}・${label}）`, title=plain_text `${place} の雨雲レーダー`) ] })`（`sns-to-slack.json` の既存の渡し方に合わせる）
 2. **`サムネイル確認`**（HTTP Request）: `method: GET`、`thumbUrl`、タイムアウト **8 秒**（Worker の上流 4 秒＋合成より長く、Slack の取得拒否の目安 10 秒より短い）、`fullResponse: true`・`neverError: true`・`responseFormat: "file"`（`json = { headers, statusCode, statusMessage }`、`headers` のキーは小文字の `content-type`）。**On Error は「Continue (using error output)」**（接続エラー・タイムアウト時はエラー出力へ）
-3. **`サムネイルあり？`**（IF）: `statusCode === 200` かつ `headers['content-type']` が `image/png` を含む → true（正常出力だけを受けるので `headers`・`statusCode` は必ずある）
-4. **`Slack投稿（画像）`**（Slack ノード）: `messageType: block`、`blocksUi: ={{ $('重複抑制と文面').item.json.slackMessage }}`、`text: ={{ $('重複抑制と文面').item.json.text }}`（`サムネイル確認` の後は `$json` が応答ヘッダ・ステータスに置き換わるため、前のノードを名前で参照する）。**On Error を「Continue (using error output)」**にする
-5. **`Slack投稿`**（既存のテキスト投稿）: `text` の参照を `={{ $('重複抑制と文面').item.json.text }}` に変える（画像ありのエラー出力からも同じ本文を出せるようにする）
+3. **`サムネイルあり？`**（IF）: 型をそろえた式 `Number($json.statusCode)` が 200 に等しい かつ `String($json.headers?.['content-type'] ?? '')` が `image/png` を含む → true（strict 検証で型エラーにしない）。**On Error を「Continue (using error output)」**にし、エラー出力（`main[2]`）→ `Slack投稿`
+4. **`Slack投稿（画像）`**（Slack ノード）: `messageType: block`、`blocksUi: ={{ $('重複抑制と文面').first().json.slackBlocksJson }}`、`text: ={{ $('重複抑制と文面').first().json.text }}`（`サムネイル確認` の後は `$json` が応答ヘッダ・ステータスに置き換わる。エラー出力経由でも pairedItem に依存しないよう `.first()` で参照する）。**On Error を「Continue (using error output)」**にする
+5. **`Slack投稿`**（既存のテキスト投稿）: `text` の参照を `={{ $('重複抑制と文面').first().json.text }}` に変える（エラー出力からも同じ本文を出せるようにする）
 
 接続: `未通知のonset？` true → `サムネイル確認`
 - 正常出力 → `サムネイルあり？`
@@ -224,4 +224,5 @@
 
 - rev.1: 初版（Slack 雨通知のサムネイル画像。Worker の thumb エンドポイントと n8n の Block Kit 化）
 - rev.2: 設計レビュー（`reviews/2026-12-25-design-12-review.md`）反映。ピン位置は「タイル 1 枚の `(px, py)`」に統一（中心ではない）、キャッシュの hit/miss 手順とキー規則、`immutable` 撤回、KV 状態・入力不正・フェイクの判定順、時間上限（Worker 4 秒・n8n 8 秒）、ズームを判定と同じ 8 に統一、合成式とピンの画素規則、帰属文言、n8n の失敗フォールバック、テスト範囲
+- rev.4: PR レビュー（Grok Build・grok-4.7）反映。フェイク時の判定順の記述を実装に合わせ、`parseFrameParts` の置き場と `latLonToTilePixel` の扱いを明記、n8n は `blocksUi` を JSON 文字列（`slackBlocksJson`）にし参照を `.first()` に、`サムネイルあり？` は型をそろえた式と error output（`main[2]`）で失敗時も本文へ落とす
 - rev.3: 実装中の目視で、地点を含むタイル 1 枚だけだと地点が画像の端に寄り、ピンが欠け、周囲の雨（北側など）が切れることが分かったため、**画像の中心 = 地点**に変更（256×256 の窓を最大 4 枚のタイルから切り出す。ピンは中心固定で欠けない）。n8n の `サムネイル確認` は onError を error output にして失敗経路を明確化（`サムネイルあり？` は正常出力のみ受ける）
