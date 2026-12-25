@@ -36,6 +36,7 @@
 | 9 | `08-free-tier-hosting-options.md` | 無料ホスティングの**比較（参考）** |
 | （拡張） | `10-nowc-one-hour-forecast.md` | **N1＋N2 統合**で約1時間先の短期予報コマを扱う修正設計 |
 | （拡張） | `11-n8n-slack-rain-alerts.md` | **地点の雨近づき通知**（`/api/v1/alerts/precip` + n8n + Slack） |
+| （拡張） | `12-slack-rain-thumbnail.md` | **雨通知のサムネイル画像**（`/api/v1/radar/thumb.png` ＋ Block Kit の image block） |
 
 **CI/CD（informative）**: **`.github/workflows/rainmap-ci.yml`**（型検査・Web ビルド）、**`.github/workflows/deploy-pages.yml`**（`main` の `web/**` 変更時に GitHub Actions Pages へデプロイ）。Worker の本番デプロイは **手動 Wrangler**（`README.md`）。
 

@@ -80,6 +80,7 @@
 | `GET /api/v1/radar/meta` | メタデータ JSON（契約は `02`）。**現行実装**は応答ヘッダ **`X-Rainmap-Jma-Nowc-Time`**（`utc_digits` 等）を付与。**Cache-Control**: 本番メタは **`max-age=30, stale-while-revalidate=120`**（フェイク時は `no-store`） |
 | `GET /tiles/nowc/{frame_id}/{z}/{x}/{y}.png` | HRPNs タイルの **オンデマンドプロキシ**。成功時 **`Cache-Control: public, max-age=86400, immutable`**（`worker/src/index.ts`） |
 | `GET /api/v1/alerts/precip` | 地点の短期降水評価（タイル画素サンプリング）。`notify_recommended` 等。詳細は `11`。**Cache-Control**: `max-age=60, stale-while-revalidate=120` |
+| `GET /api/v1/radar/thumb.png` | 雨通知用のサムネイル画像（地図＋雨雲＋地点ピン、256×256 PNG）。詳細は `12`。**Cache-Control**: `public, max-age=86400` |
 | `GET /api/v1/geocode/search` | 日本語住所のジオコード（国土地理院）。n8n で地名→座標にするときにも使える |
 | `GET /healthz` | 死活・鮮度の目安。**JSON**: `ok`, `environment`, `fake_provider`, `last_ingest_ms`, `n2_ok`, **`jma_nowc_time_parse`**。**Cache-Control**: `no-store` |
 

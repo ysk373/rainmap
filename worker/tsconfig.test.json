@@ -6,5 +6,5 @@
     "noEmit": false,
     "outDir": "dist/test-build"
   },
-  "include": ["src/precip.ts"]
+  "include": ["src/precip.ts", "src/thumb.ts"]
 }

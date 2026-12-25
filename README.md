@@ -86,7 +86,7 @@ VITE_API_BASE_URL=https://<your-worker-host> VITE_BASE_PATH=/<repo>/ npm run bui
 2. n8n に ysk373/n8n の [`workflows/upcoming-rain-slack.json`](https://github.com/ysk373/n8n/blob/main/workflows/upcoming-rain-slack.json) を Import
 3. 監視地点の緯度経度・API オリジン・Slack チャンネルは ysk373/n8n の `.env` の `RAIN_ALERT_LAT` / `RAIN_ALERT_LON` / `RAINMAP_API_BASE` / `SLACK_CHANNEL_RAIN` で設定し、Slack 資格情報を選んで Active（詳しくは ysk373/n8n の README）
 
-詳細は [design/11-n8n-slack-rain-alerts.md](design/11-n8n-slack-rain-alerts.md)。判定 API の例:
+雨通知に地図＋雨雲＋地点ピンの画像を付ける場合は `12` を読む。詳細は [design/11-n8n-slack-rain-alerts.md](design/11-n8n-slack-rain-alerts.md)。判定 API の例:
 
 ```bash
 curl -sS 'https://rainmap-api.ysk373.workers.dev/api/v1/alerts/precip?lat=35.681236&lon=139.767125' | jq '{raining_soon, notify_recommended, eta_minutes, onset}'
